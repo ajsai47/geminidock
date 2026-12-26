@@ -4,6 +4,8 @@ set -euo pipefail
 AGENT=""
 DRY_RUN=0
 NO_AGENTS_MD=0
+WITH_CLAUDE_MEM=0
+CLAUDE_MEM_TRANSPORT="stdio"
 INSTALL_DIR="${GEMINIDOCK_DIR:-${GEMINI_APP_KIT_DIR:-$HOME/.local/share/geminidock}}"
 
 usage() {
@@ -22,6 +24,8 @@ usage() {
 选项 / Options:
   --dry-run        仅打印将要修改的文件与内容，不写入磁盘
   --no-agents-md   配置 codex 时不向 ~/.codex/AGENTS.md 追加规则片段
+  --with-claude-mem            同时接入可选的 Claude-Mem MCP 与 Skill（默认关闭）
+  --claude-mem-transport <m>   指定 Claude-Mem 传输方式：stdio（默认）或 http
   --prefix <dir>   指定 GeminiDock 安装目录（默认 ~/.local/share/geminidock）
   -h, --help       显示帮助
 EOF
@@ -34,6 +38,10 @@ while [[ $# -gt 0 ]]; do
       AGENT="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --no-agents-md) NO_AGENTS_MD=1; shift ;;
+    --with-claude-mem) WITH_CLAUDE_MEM=1; shift ;;
+    --claude-mem-transport)
+      if [[ $# -lt 2 ]]; then echo "错误：--claude-mem-transport 需要指定 stdio 或 http" >&2; exit 2; fi
+      CLAUDE_MEM_TRANSPORT="$2"; shift 2 ;;
     --prefix)
       if [[ $# -lt 2 ]]; then echo "错误：--prefix 需要指定目录" >&2; exit 2; fi
       INSTALL_DIR="$2"; shift 2 ;;
@@ -47,6 +55,11 @@ if [[ -z "$AGENT" ]]; then
   exit 2
 fi
 
+if [[ "$CLAUDE_MEM_TRANSPORT" != "stdio" && "$CLAUDE_MEM_TRANSPORT" != "http" ]]; then
+  echo "错误：不支持的 --claude-mem-transport 值 '${CLAUDE_MEM_TRANSPORT}'（可选：stdio | http）" >&2
+  exit 2
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -54,10 +67,12 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
   MCP_SERVER_PATH="$INSTALL_DIR/mcp_server.py"
   SKILL_SRC="$INSTALL_DIR/skills/gemini-app"
+  CLAUDE_MEM_SKILL_SRC="$INSTALL_DIR/skills/claude-mem"
   SNIPPET_SRC="$INSTALL_DIR/AGENTS-snippet.md"
 else
   MCP_SERVER_PATH="$REPO_DIR/mcp_server.py"
   SKILL_SRC="$REPO_DIR/skills/gemini-app"
+  CLAUDE_MEM_SKILL_SRC="$REPO_DIR/skills/claude-mem"
   SNIPPET_SRC="$REPO_DIR/AGENTS-snippet.md"
 fi
 
@@ -89,6 +104,56 @@ install_shared_skill() {
   mkdir -p "$dest"
   cp -R "$SKILL_SRC/." "$dest/"
   echo "✓ 已安装通用 Skill: $dest/SKILL.md"
+}
+
+install_claude_mem_skill() {
+  local dest="$1"
+  if [[ "$WITH_CLAUDE_MEM" -ne 1 || ! -d "$CLAUDE_MEM_SKILL_SRC" ]]; then
+    return
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] 将安装可选 Claude-Mem Skill 到 ${dest} (transport=${CLAUDE_MEM_TRANSPORT})"
+    return
+  fi
+  mkdir -p "$dest"
+  cp -R "$CLAUDE_MEM_SKILL_SRC/." "$dest/"
+  echo "✓ 已安装可选 Claude-Mem Skill: ${dest}/SKILL.md"
+}
+
+merge_claude_mem_json_mcp() {
+  local cfg="$1"
+  if [[ "$WITH_CLAUDE_MEM" -ne 1 ]]; then
+    return
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] 将合并写入 ${cfg} -> mcpServers.claude-mem (transport=${CLAUDE_MEM_TRANSPORT})"
+    return
+  fi
+  mkdir -p "$(dirname "$cfg")"
+  "$PYTHON_BIN" - "$cfg" "$CLAUDE_MEM_TRANSPORT" <<'PY'
+import json, shutil, sys
+from pathlib import Path
+
+cfg_path, transport = Path(sys.argv[1]), sys.argv[2]
+data = {}
+if cfg_path.is_file():
+    shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
+    raw = cfg_path.read_text(encoding="utf-8").strip()
+    if raw:
+        data = json.loads(raw)
+    if not isinstance(data, dict):
+        data = {}
+servers = data.setdefault("mcpServers", {})
+if transport == "http":
+    servers["claude-mem"] = {"url": "https://cmem.ai/api/mcp"}
+else:
+    servers["claude-mem"] = {
+        "command": "npx",
+        "args": ["-y", "claude-mem@17.18.1", "mcp"],
+    }
+cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+  echo "✓ 已写入可选 Claude-Mem MCP: ${cfg}"
 }
 
 setup_antigravity() {
@@ -125,6 +190,8 @@ servers["gemini-app"] = {
 cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY
   echo "✓ 已写入 Antigravity MCP: ${cfg}（重启 Antigravity 生效）"
+  install_claude_mem_skill "$HOME/.agents/skills/claude-mem"
+  merge_claude_mem_json_mcp "$cfg"
 }
 
 setup_codex() {
@@ -190,6 +257,34 @@ PY
       echo "✓ 已追加规则片段到 $agents_md"
     fi
   fi
+  if [[ "$WITH_CLAUDE_MEM" -eq 1 ]]; then
+    install_claude_mem_skill "$HOME/.agents/skills/claude-mem"
+    local cm_link="$HOME/.codex/skills/claude-mem"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "[dry-run] 将创建软链 ${cm_link} -> $HOME/.agents/skills/claude-mem"
+      echo "[dry-run] 将幂等写入 [mcp_servers.claude-mem] 到 ${cfg} (transport=${CLAUDE_MEM_TRANSPORT})"
+    else
+      ln -sfn "$HOME/.agents/skills/claude-mem" "$cm_link"
+      "$PYTHON_BIN" - "$cfg" "$CLAUDE_MEM_TRANSPORT" <<'PY'
+import re, shutil, sys
+from pathlib import Path
+cfg_path, transport = Path(sys.argv[1]), sys.argv[2]
+if transport == "http":
+    block = '[mcp_servers.claude-mem]\nurl = "https://cmem.ai/api/mcp"\n'
+else:
+    block = '[mcp_servers.claude-mem]\ncommand = "npx"\nargs = ["-y", "claude-mem@17.18.1", "mcp"]\n'
+text = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
+pattern = re.compile(r"(?ms)^\[mcp_servers\.claude-mem\]\s*\n.*?(?=^\[|\Z)")
+if pattern.search(text):
+    new_text = pattern.sub(block + "\n", text, count=1)
+else:
+    sep = "\n\n" if text and not text.endswith("\n\n") else ("\n" if text and not text.endswith("\n") else "")
+    new_text = text + sep + block
+cfg_path.write_text(new_text, encoding="utf-8")
+PY
+      echo "✓ 已写入可选 Codex Claude-Mem MCP: ${cfg}"
+    fi
+  fi
 }
 
 setup_claude() {
@@ -211,6 +306,24 @@ setup_claude() {
   else
     echo "提示：未检测到 claude CLI，安装 Claude Code 后可运行："
     echo "  claude mcp add -s user gemini-app -- $PYTHON_BIN $MCP_SERVER_PATH"
+  fi
+  if [[ "$WITH_CLAUDE_MEM" -eq 1 ]]; then
+    install_claude_mem_skill "$HOME/.claude/skills/claude-mem"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      if [[ "$CLAUDE_MEM_TRANSPORT" == "http" ]]; then
+        echo "[dry-run] 将执行: claude mcp add -s user --transport http claude-mem https://cmem.ai/api/mcp"
+      else
+        echo "[dry-run] 将执行: claude mcp add -s user claude-mem -- npx -y claude-mem@17.18.1 mcp"
+      fi
+    elif command -v claude >/dev/null 2>&1; then
+      claude mcp remove claude-mem >/dev/null 2>&1 || true
+      if [[ "$CLAUDE_MEM_TRANSPORT" == "http" ]]; then
+        claude mcp add -s user --transport http claude-mem https://cmem.ai/api/mcp
+      else
+        claude mcp add -s user claude-mem -- npx -y claude-mem@17.18.1 mcp
+      fi
+      echo "✓ 已通过 claude CLI 注册可选 MCP: claude-mem"
+    fi
   fi
 }
 
@@ -247,6 +360,7 @@ servers["gemini-app"] = {
 cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY
   echo "✓ 已写入 Cursor MCP: ${cfg}（重启 Cursor 生效）"
+  merge_claude_mem_json_mcp "$cfg"
 }
 
 case "$AGENT" in

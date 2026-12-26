@@ -119,6 +119,7 @@ FILES_TO_COPY=(
   "run_status.py"
   "mcp_server.py"
   "colab_mcp_bridge.py"
+  "claude_mem_bridge.py"
   "setup-mcp.sh"
   "setup-colab.sh"
   "install.sh"
@@ -175,6 +176,7 @@ else
   [[ -f "$INSTALL_DIR/uninstall.sh" ]] && chmod +x "$INSTALL_DIR/uninstall.sh"
   [[ -f "$INSTALL_DIR/mcp_server.py" ]] && chmod +x "$INSTALL_DIR/mcp_server.py"
   [[ -f "$INSTALL_DIR/colab_mcp_bridge.py" ]] && chmod +x "$INSTALL_DIR/colab_mcp_bridge.py"
+  [[ -f "$INSTALL_DIR/claude_mem_bridge.py" ]] && chmod +x "$INSTALL_DIR/claude_mem_bridge.py"
   if [[ -d "$INSTALL_DIR/scripts" ]]; then
     chmod +x "$INSTALL_DIR/scripts/"*.sh 2>/dev/null || true
   fi
